@@ -3,7 +3,7 @@ use std::{
     net::{Shutdown, TcpStream},
     sync::{
         Mutex,
-        mpsc::{self, Receiver, TryRecvError},
+        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
     },
     thread,
     time::{Duration, Instant},
@@ -12,9 +12,10 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use snow::{Builder, TransportState};
 
-use crate::audio::{self, FRAME_BYTES};
+use crate::audio::{self, DesktopMode, FRAME_BYTES, SYSTEM_FRAME_BYTES};
 
-const MAGIC: &[u8] = b"MICSHARE\x01";
+const LEGACY_MAGIC: &[u8] = b"MICSHARE\x01";
+const MAGIC: &[u8] = b"MICSHARE\x02";
 const POLL: Duration = Duration::from_millis(100);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 const CONSENT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -23,7 +24,10 @@ const TAG_BYTES: usize = 16;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Control {
     Accept,
-    Confirm { share_microphone: bool },
+    Confirm {
+        share_microphone: bool,
+        desktop: DesktopMode,
+    },
     Cancel,
 }
 
@@ -31,7 +35,7 @@ pub enum Control {
 pub enum Event {
     Incoming,
     Verify(String),
-    Connected { sending: bool },
+    Connected { sending: bool, desktop: DesktopMode },
 }
 
 fn next_control(commands: &Receiver<Control>) -> Result<Option<Control>> {
@@ -45,7 +49,7 @@ fn next_control(commands: &Receiver<Control>) -> Result<Option<Control>> {
 // One socket read per poll so deadlines and Cancel still apply to partial records.
 fn read_part(socket: &mut TcpStream, dest: &mut [u8]) -> Result<usize> {
     match socket.read(dest) {
-        Ok(0) => bail!("Peer disconnected"),
+        Ok(0) => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Peer disconnected").into()),
         Ok(count) => Ok(count),
         Err(error)
             if matches!(
@@ -88,38 +92,59 @@ fn wait_for_accept(socket: &mut TcpStream, commands: &Receiver<Control>) -> Resu
     }
 }
 
+fn negotiated(local: DesktopMode, remote: DesktopMode) -> DesktopMode {
+    match (local, remote) {
+        (DesktopMode::Send, DesktopMode::Play) | (DesktopMode::Play, DesktopMode::Send) => local,
+        _ => DesktopMode::Off,
+    }
+}
+
 fn verify(
     socket: &mut TcpStream,
     crypto: &mut TransportState,
     commands: &Receiver<Control>,
-) -> Result<bool> {
+    legacy: bool,
+) -> Result<(bool, DesktopMode)> {
     let deadline = Instant::now() + CONSENT_TIMEOUT;
     let mut local_choice = None;
-    let mut remote = false;
+    let mut remote_choice = None;
     let mut record = [0; 1 + TAG_BYTES];
     let mut filled = 0;
     loop {
         ensure!(Instant::now() < deadline, "Pairing confirmation expired");
-        if let Some(Control::Confirm { share_microphone }) = next_control(commands)?
+        if let Some(Control::Confirm {
+            share_microphone,
+            desktop,
+        }) = next_control(commands)?
             && local_choice.is_none()
         {
             let mut confirmation = [0; 1 + TAG_BYTES];
-            crypto.write_message(&[1], &mut confirmation)?;
+            let desktop = if legacy { DesktopMode::Off } else { desktop };
+            let choice = match desktop {
+                DesktopMode::Off => 1,
+                DesktopMode::Send => 2,
+                DesktopMode::Play => 3,
+            };
+            crypto.write_message(&[choice], &mut confirmation)?;
             socket.write_all(&confirmation)?;
-            local_choice = Some(share_microphone);
+            local_choice = Some((share_microphone, desktop));
         }
-        if !remote {
+        if remote_choice.is_none() {
             filled += read_part(socket, &mut record[filled..])?;
             if filled == record.len() {
                 let mut answer = [0];
                 crypto.read_message(&record, &mut answer)?;
-                ensure!(answer == [1], "Peer declined pairing");
-                remote = true;
+                remote_choice = Some(match answer[0] {
+                    1 => DesktopMode::Off,
+                    2 if !legacy => DesktopMode::Send,
+                    3 if !legacy => DesktopMode::Play,
+                    _ => bail!("Invalid pairing confirmation"),
+                });
             }
         }
-        if remote {
-            if let Some(share_microphone) = local_choice {
-                return Ok(share_microphone);
+        if let Some(remote) = remote_choice {
+            if let Some((share_microphone, desktop)) = local_choice {
+                return Ok((share_microphone, negotiated(desktop, remote)));
             }
             ensure!(
                 read_part(socket, &mut [0])? == 0,
@@ -134,20 +159,23 @@ fn pair(
     initiator: bool,
     commands: &Receiver<Control>,
     emit: &mut impl FnMut(Event),
-) -> Result<(TransportState, bool)> {
+) -> Result<(TransportState, bool, DesktopMode)> {
     socket.set_nodelay(true)?;
     socket.set_read_timeout(Some(POLL))?;
     socket.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    if initiator {
+    let magic = if initiator {
         socket.write_all(MAGIC)?;
         let mut reply = [0];
-        read_until(
-            socket,
-            &mut reply,
-            Instant::now() + CONSENT_TIMEOUT,
-            commands,
-        )?;
+        read_until(socket, &mut reply, Instant::now() + CONSENT_TIMEOUT, commands)
+            .map_err(|error| {
+                if error.downcast_ref::<io::Error>().is_some_and(|io| matches!(io.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset)) {
+                    error.context("Peer closed before accepting. Update older peers or initiate a microphone-only connection from the older app")
+                } else {
+                    error
+                }
+            })?;
         ensure!(reply == [1], "Peer declined the connection");
+        MAGIC
     } else {
         let mut header = [0; MAGIC.len()];
         read_until(
@@ -156,18 +184,25 @@ fn pair(
             Instant::now() + HANDSHAKE_TIMEOUT,
             commands,
         )?;
-        ensure!(header == MAGIC, "Incompatible connection request");
+        let magic = if header == MAGIC {
+            MAGIC
+        } else if header == LEGACY_MAGIC {
+            LEGACY_MAGIC
+        } else {
+            bail!("Incompatible connection request. Update both apps to the same version.")
+        };
         emit(Event::Incoming);
         if let Err(reason) = wait_for_accept(socket, commands) {
             let _ = socket.write_all(&[0]);
             return Err(reason);
         }
         socket.write_all(&[1])?;
-    }
+        magic
+    };
 
     // XX authenticates possession of fresh per-session keys. The users authenticate
     // the two machines by comparing the transcript over an independent channel.
-    let builder = Builder::new("Noise_XX_25519_ChaChaPoly_BLAKE2s".parse()?).prologue(MAGIC)?;
+    let builder = Builder::new("Noise_XX_25519_ChaChaPoly_BLAKE2s".parse()?).prologue(magic)?;
     let key = builder.generate_keypair()?;
     let builder = builder.local_private_key(&key.private)?;
     let mut handshake = if initiator {
@@ -197,8 +232,8 @@ fn pair(
         .join(" ");
     let mut crypto = handshake.into_transport_mode()?;
     emit(Event::Verify(code));
-    let share_microphone = verify(socket, &mut crypto, commands)?;
-    Ok((crypto, share_microphone))
+    let (share_microphone, desktop) = verify(socket, &mut crypto, commands, magic == LEGACY_MAGIC)?;
+    Ok((crypto, share_microphone, desktop))
 }
 
 fn audio_socket_error(error: io::Error) -> anyhow::Error {
@@ -211,40 +246,101 @@ fn audio_socket_error(error: io::Error) -> anyhow::Error {
     }
 }
 
+// A record holds exactly 20 ms of mono PCM, optionally followed by 20 ms of stereo
+// PCM. Only a negotiated desktop sender appends that field. Channel boundaries and
+// record sizes are fixed for the session, and Noise authenticates the whole record.
+const MAX_PCM: usize = FRAME_BYTES + SYSTEM_FRAME_BYTES;
+
+fn write_record(socket: &mut TcpStream, crypto: &Mutex<TransportState>, pcm: &[u8]) -> Result<()> {
+    let mut record = [0; MAX_PCM + TAG_BYTES];
+    let size = crypto.lock().unwrap().write_message(pcm, &mut record)?;
+    socket
+        .write_all(&record[..size])
+        .map_err(audio_socket_error)
+}
+
+fn read_record(
+    socket: &mut TcpStream,
+    crypto: &Mutex<TransportState>,
+    pcm: &mut [u8],
+) -> Result<()> {
+    let mut record = [0; MAX_PCM + TAG_BYTES];
+    let record = &mut record[..pcm.len() + TAG_BYTES];
+    socket.read_exact(record).map_err(audio_socket_error)?;
+    crypto.lock().unwrap().read_message(record, pcm)?;
+    Ok(())
+}
+
+fn enqueue<const N: usize>(queue: &SyncSender<[u8; N]>, frame: [u8; N]) -> Result<()> {
+    match queue.try_send(frame) {
+        Ok(()) | Err(TrySendError::Full(_)) => Ok(()),
+        Err(TrySendError::Disconnected(_)) => bail!("Audio worker stopped"),
+    }
+}
+
+fn capture<const N: usize>(mut pipe: impl Read, queue: SyncSender<[u8; N]>) -> Result<()> {
+    loop {
+        let mut frame = [0; N];
+        pipe.read_exact(&mut frame).context("Reading local audio")?;
+        enqueue(&queue, frame)?;
+    }
+}
+
+fn play<const N: usize>(mut pipe: impl Write, frames: Receiver<[u8; N]>) -> Result<()> {
+    for frame in frames {
+        pipe.write_all(&frame).context("Writing received audio")?;
+    }
+    Ok(())
+}
+
 fn send_audio(
     mut socket: TcpStream,
     crypto: &Mutex<TransportState>,
-    mut capture: Option<impl Read>,
+    mic: Receiver<[u8; FRAME_BYTES]>,
+    system: Option<Receiver<[u8; SYSTEM_FRAME_BYTES]>>,
 ) -> Result<()> {
-    let mut pcm = [0; FRAME_BYTES];
-    let mut record = [0; FRAME_BYTES + TAG_BYTES];
+    let period = Duration::from_millis(20);
+    let mut next = Instant::now();
     loop {
-        if let Some(input) = &mut capture {
-            input
-                .read_exact(&mut pcm)
-                .context("Reading local microphone")?;
-        } else {
-            // Keep the stream clocked on a machine that only receives audio.
-            thread::sleep(Duration::from_millis(20));
+        thread::sleep(next.saturating_duration_since(Instant::now()));
+        let mut pcm = [0; MAX_PCM];
+        if let Ok(frame) = mic.try_recv() {
+            pcm[..FRAME_BYTES].copy_from_slice(&frame);
         }
-        crypto.lock().unwrap().write_message(&pcm, &mut record)?;
-        socket.write_all(&record).map_err(audio_socket_error)?;
+        let length = if let Some(system) = &system {
+            if let Ok(frame) = system.try_recv() {
+                pcm[FRAME_BYTES..].copy_from_slice(&frame);
+            }
+            MAX_PCM
+        } else {
+            FRAME_BYTES
+        };
+        write_record(&mut socket, crypto, &pcm[..length])?;
+        next += period;
+        if next < Instant::now() {
+            next = Instant::now() + period;
+        }
     }
 }
 
 fn receive_audio(
     mut socket: TcpStream,
     crypto: &Mutex<TransportState>,
-    mut playback: impl Write,
+    mic: SyncSender<[u8; FRAME_BYTES]>,
+    system: Option<SyncSender<[u8; SYSTEM_FRAME_BYTES]>>,
 ) -> Result<()> {
-    let mut pcm = [0; FRAME_BYTES];
-    let mut record = [0; FRAME_BYTES + TAG_BYTES];
+    let length = if system.is_some() {
+        MAX_PCM
+    } else {
+        FRAME_BYTES
+    };
+    let mut pcm = [0; MAX_PCM];
     loop {
-        socket.read_exact(&mut record).map_err(audio_socket_error)?;
-        crypto.lock().unwrap().read_message(&record, &mut pcm)?;
-        playback
-            .write_all(&pcm)
-            .context("Writing to the virtual microphone")?;
+        read_record(&mut socket, crypto, &mut pcm[..length])?;
+        enqueue(&mic, pcm[..FRAME_BYTES].try_into().unwrap())?;
+        if let Some(system) = &system {
+            enqueue(system, pcm[FRAME_BYTES..].try_into().unwrap())?;
+        }
     }
 }
 
@@ -266,25 +362,56 @@ fn run_session(
     commands: &Receiver<Control>,
     emit: &mut impl FnMut(Event),
 ) -> Result<()> {
-    let (crypto, share_microphone) = pair(socket, initiator, commands, emit)?;
+    let (crypto, share_microphone, desktop) = pair(socket, initiator, commands, emit)?;
     let crypto = Mutex::new(crypto);
     socket.set_read_timeout(Some(Duration::from_secs(15)))?;
     let sending = socket.try_clone()?;
     let receiving = socket.try_clone()?;
-    let (audio, capture, playback) =
-        audio::open(share_microphone).context("Opening Linux audio devices")?;
+    let (audio, mic_input, mic_output, system_input, speaker_output) =
+        audio::open(share_microphone, desktop).context("Opening Linux audio devices")?;
     emit(Event::Connected {
-        sending: capture.is_some(),
+        sending: mic_input.is_some(),
+        desktop,
     });
     thread::scope(|scope| {
         let (done, ended) = mpsc::channel();
+        // Keep at most 60 ms per pipe. A stalled physical device must not accumulate
+        // latency, stall the TCP reader, or block the other audio route.
+        let (mic_tx, mic_rx) = mpsc::sync_channel(3);
+        if let Some(pipe) = mic_input {
+            let done = done.clone();
+            scope.spawn(move || {
+                let _ = done.send(capture(pipe, mic_tx));
+            });
+        }
+        let system_rx = system_input.map(|pipe| {
+            let (tx, rx) = mpsc::sync_channel(3);
+            let done = done.clone();
+            scope.spawn(move || {
+                let _ = done.send(capture(pipe, tx));
+            });
+            rx
+        });
+        let (out_tx, out_rx) = mpsc::sync_channel(3);
+        let playback_done = done.clone();
+        scope.spawn(move || {
+            let _ = playback_done.send(play(mic_output, out_rx));
+        });
+        let speaker_tx = speaker_output.map(|pipe| {
+            let (tx, rx) = mpsc::sync_channel(3);
+            let done = done.clone();
+            scope.spawn(move || {
+                let _ = done.send(play(pipe, rx));
+            });
+            tx
+        });
         let sender_done = done.clone();
         let crypto = &crypto;
         scope.spawn(move || {
-            let _ = sender_done.send(send_audio(sending, crypto, capture));
+            let _ = sender_done.send(send_audio(sending, crypto, mic_rx, system_rx));
         });
         scope.spawn(move || {
-            let _ = done.send(receive_audio(receiving, crypto, playback));
+            let _ = done.send(receive_audio(receiving, crypto, out_tx, speaker_tx));
         });
         let result = loop {
             if let Err(reason) = next_control(commands) {
@@ -316,41 +443,88 @@ mod tests {
     }
 
     #[test]
-    fn both_users_confirm_before_bidirectional_audio() {
+    fn both_confirm_before_independently_routed_audio() {
         let (client, server) = sockets();
         let (server_tx, server_rx) = mpsc::channel();
         let (client_tx, client_rx) = mpsc::channel();
         let (events, seen) = mpsc::channel();
+        let (client_ready, await_client) = mpsc::channel();
+        let (server_ready, await_server) = mpsc::channel();
         thread::scope(|scope| {
-            for (mut socket, initiator, controls) in
-                [(client, true, client_rx), (server, false, server_rx)]
-            {
+            for (mut socket, initiator, controls, ready, wait_peer) in [
+                (client, true, client_rx, client_ready, await_server),
+                (server, false, server_rx, server_ready, await_client),
+            ] {
                 let events = events.clone();
                 scope.spawn(move || {
-                    let (crypto, share_microphone) =
+                    let (crypto, sending, desktop) =
                         pair(&mut socket, initiator, &controls, &mut |event| {
                             events.send((initiator, event)).unwrap();
                         })
                         .unwrap();
-                    assert_eq!(share_microphone, initiator);
+                    assert_eq!(sending, initiator);
+                    assert_eq!(
+                        desktop,
+                        if initiator {
+                            DesktopMode::Send
+                        } else {
+                            DesktopMode::Play
+                        }
+                    );
                     events
-                        .send((
-                            initiator,
-                            Event::Connected {
-                                sending: share_microphone,
-                            },
-                        ))
+                        .send((initiator, Event::Connected { sending, desktop }))
                         .unwrap();
-                    let crypto = Mutex::new(crypto);
-                    let frame = [initiator as u8; FRAME_BYTES];
-                    // Send one frame through the production worker, then simulate capture EOF.
-                    let sent =
-                        send_audio(socket.try_clone().unwrap(), &crypto, Some(frame.as_slice()));
-                    assert!(sent.is_err());
-                    socket.shutdown(Shutdown::Write).unwrap();
-                    let mut pcm = Vec::new();
-                    assert!(receive_audio(socket, &crypto, &mut pcm).is_err());
-                    assert_eq!(pcm, [(!initiator) as u8; FRAME_BYTES]);
+
+                    let crypto = &Mutex::new(crypto);
+                    let mono = [0x11; FRAME_BYTES];
+                    // Distinct samples for left and right expose channel loss or swaps.
+                    let stereo = std::array::from_fn(|i| [0x34, 0x12, 0x78, 0x56][i % 4]);
+                    let (mic_tx, mic_rx) = mpsc::sync_channel(3);
+                    let (system_tx, system_rx) = mpsc::sync_channel(3);
+                    if sending {
+                        mic_tx.send(mono).unwrap();
+                    }
+                    if desktop == DesktopMode::Send {
+                        system_tx.send(stereo).unwrap();
+                    }
+                    let (to_mic, from_mic) = mpsc::sync_channel(3);
+                    let (to_speakers, from_speakers) = mpsc::sync_channel(3);
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    let sender_socket = socket.try_clone().unwrap();
+                    let receiver_socket = socket.try_clone().unwrap();
+                    thread::scope(|scope| {
+                        scope.spawn(move || {
+                            send_audio(
+                                sender_socket,
+                                crypto,
+                                mic_rx,
+                                (desktop == DesktopMode::Send).then_some(system_rx),
+                            )
+                        });
+                        scope.spawn(move || {
+                            receive_audio(
+                                receiver_socket,
+                                crypto,
+                                to_mic,
+                                (desktop == DesktopMode::Play).then_some(to_speakers),
+                            )
+                        });
+                        let timeout = Duration::from_secs(3);
+                        let got_mic = from_mic.recv_timeout(timeout).unwrap();
+                        if initiator {
+                            assert_eq!(got_mic, [0; FRAME_BYTES]);
+                        } else {
+                            assert_eq!(got_mic, mono);
+                            assert_eq!(from_speakers.recv_timeout(timeout).unwrap(), stereo);
+                        }
+                        // Both peers must receive their first frame before teardown.
+                        ready.send(()).unwrap();
+                        let ready = wait_peer.recv_timeout(timeout);
+                        socket.shutdown(Shutdown::Both).unwrap();
+                        ready.unwrap();
+                    });
                 });
             }
             let next = || seen.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -367,16 +541,97 @@ mod tests {
             client_tx
                 .send(Control::Confirm {
                     share_microphone: true,
+                    desktop: DesktopMode::Send,
                 })
                 .unwrap();
             assert!(seen.recv_timeout(POLL * 2).is_err());
             server_tx
                 .send(Control::Confirm {
                     share_microphone: false,
+                    desktop: DesktopMode::Play,
                 })
                 .unwrap();
             assert!(matches!(next(), (_, Event::Connected { .. })));
             assert!(matches!(next(), (_, Event::Connected { .. })));
+        });
+    }
+
+    #[test]
+    fn system_audio_requires_complementary_choices() {
+        use DesktopMode::{Off, Play, Send};
+        for local in [Off, Send, Play] {
+            for remote in [Off, Send, Play] {
+                let expected = match (local, remote) {
+                    (Send, Play) => Send,
+                    (Play, Send) => Play,
+                    _ => Off,
+                };
+                assert_eq!(negotiated(local, remote), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn old_microphone_only_initiator_can_still_send_audio() {
+        let (mut client, mut server) = sockets();
+        let (commands, controls) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let (crypto, sending, mode) = pair(&mut server, false, &controls, &mut |event| {
+                    commands
+                        .send(match event {
+                            Event::Incoming => Control::Accept,
+                            Event::Verify(_) => Control::Confirm {
+                                share_microphone: false,
+                                desktop: DesktopMode::Play,
+                            },
+                            _ => unreachable!(),
+                        })
+                        .unwrap();
+                })
+                .unwrap();
+                assert!(!sending);
+                assert_eq!(mode, DesktopMode::Off);
+                let mut pcm = [0; FRAME_BYTES];
+                read_record(&mut server, &Mutex::new(crypto), &mut pcm).unwrap();
+                assert_eq!(pcm, [42; FRAME_BYTES]);
+            });
+            // Reproduce the v1 client's exact preamble, prologue and wire sizes.
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            client.write_all(LEGACY_MAGIC).unwrap();
+            let mut answer = [0];
+            client.read_exact(&mut answer).unwrap();
+            assert_eq!(answer, [1]);
+            let builder = Builder::new("Noise_XX_25519_ChaChaPoly_BLAKE2s".parse().unwrap())
+                .prologue(LEGACY_MAGIC)
+                .unwrap();
+            let key = builder.generate_keypair().unwrap();
+            let mut handshake = builder
+                .local_private_key(&key.private)
+                .unwrap()
+                .build_initiator()
+                .unwrap();
+            let mut record = [0; 96];
+            let size = handshake.write_message(&[], &mut record).unwrap();
+            client.write_all(&record[..size]).unwrap();
+            client.read_exact(&mut record).unwrap();
+            handshake.read_message(&record, &mut []).unwrap();
+            let size = handshake.write_message(&[], &mut record).unwrap();
+            client.write_all(&record[..size]).unwrap();
+            let mut crypto = handshake.into_transport_mode().unwrap();
+            let mut confirmation = [0; 1 + TAG_BYTES];
+            crypto.write_message(&[1], &mut confirmation).unwrap();
+            client.write_all(&confirmation).unwrap();
+            client.read_exact(&mut confirmation).unwrap();
+            crypto.read_message(&confirmation, &mut answer).unwrap();
+            assert_eq!(answer, [1]);
+            let mut record = [0; FRAME_BYTES + TAG_BYTES];
+            crypto
+                .write_message(&[42; FRAME_BYTES], &mut record)
+                .unwrap();
+            client.write_all(&record).unwrap();
         });
     }
 

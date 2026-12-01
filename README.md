@@ -1,10 +1,10 @@
 # Microphone Share
 
-A Linux GPUI app that connects two computers and makes each computer’s microphone available on the other as **Shared Microphone**. It works with PulseAudio and PipeWire’s PulseAudio service (`pipewire-pulse`).
+A Linux GPUI app that connects two computers and makes each computer’s microphone available on the other as **Shared Microphone**. It can also send stereo system audio from one computer to the other computer’s speakers. It works with PulseAudio and PipeWire’s PulseAudio service (`pipewire-pulse`).
 
 ## Run on both computers
 
-On an x86-64 Linux desktop, download `microphone-share-linux-x86_64.tar.gz` from the repository’s **Releases** page. The binary is built on Ubuntu 24.04. It needs an X11 or Wayland desktop with a Vulkan-capable driver and a running per-user audio server.
+On an x86-64 Linux desktop, download `microphone-share-linux-x86_64.tar.gz` from the repository’s **Releases** page. The binary is built on Ubuntu 24.04. It needs an X11 or Wayland desktop with a Vulkan-capable driver and a running per-user audio server. [Download the latest Linux archive](https://github.com/daniel100097/microphone-share/releases/latest/download/microphone-share-linux-x86_64.tar.gz)
 
 ```sh
 sudo apt install fonts-dejavu-core pulseaudio-utils libxcb1 libxkbcommon0 libxkbcommon-x11-0
@@ -25,10 +25,18 @@ You can install the executable with `cargo install --locked --path .` and launch
 
 1. On either computer, choose **Connect** beside the other computer in **Nearby devices**. LAN discovery uses mDNS on UDP port 5353. You can also use **Direct connection** with a hostname, IPv4 address, or IPv6 address. Examples include `studio.local`, `192.168.1.25:50000`, and `[2001:db8::25]:50000`.
 2. On the other computer, choose **Accept connection** to start the key exchange.
-3. Compare all five groups of the pairing code in person or over a trusted call. Each person can turn off **Share this computer’s microphone** to receive only. Choose **Codes match** on both machines if the codes match. Choose **Decline** if they differ.
+3. Compare all five groups of the pairing code in person or over a trusted call. The microphone switch starts off for each connection. Turn on **Share this computer’s microphone** only on a PC whose microphone you want to send. Choose **Codes match** on both machines if the codes match. Choose **Decline** if they differ.
 4. In your recording, meeting, or streaming app, select **Shared Microphone**. Disconnect from either computer to stop sharing and remove the virtual inputs.
 
 When local sharing is enabled, the app captures the default recording source when the session opens, excluding monitor sources and its own virtual input. If the default is excluded, it uses the next available input. A computer without a local input can still receive audio. Select your preferred local microphone in the system sound settings before pairing.
+
+### Play system audio on the other computer
+
+1. On the receiving PC, select the speakers or headphones you want to use in Linux sound settings.
+2. Connect the two apps. On the pairing screen, set **System audio** to **Send** on the source PC and **Play** on the receiving PC. Confirm the matching codes on both machines. Leave the microphone switch off for system audio alone.
+3. On the source PC, select **Remote Speakers** as the system output to send desktop sound. To send a single app, select **Remote Speakers** for that app in its output settings or the system mixer. The receiving PC plays the stream through its selected output.
+
+System audio defaults to **Off** for each connection. Disconnect to remove the virtual output. Both PCs need a version with system audio support. An older microphone-only app can still initiate a microphone session with an updated receiver.
 
 ### Across the internet
 
@@ -38,7 +46,7 @@ Enter the other computer’s reachable public IP address, DNS name, or VPN addre
 
 Each connection uses a fresh Noise XX handshake (`Noise_XX_25519_ChaChaPoly_BLAKE2s`). The displayed code comes from the handshake transcript and authenticates the connection when compared independently. Microphone capture and virtual input creation start after both confirmations. One active peer can connect at a time.
 
-Audio travels directly over TCP as 48 kHz mono, signed 16-bit PCM, using about 0.8 Mbit/s in each direction. The virtual input uses `module-null-sink` and `module-remap-source`. To check the active input from a terminal, run `pactl list short sources` and look for `micshare_remote`.
+Audio travels directly over TCP as 48 kHz signed 16-bit PCM. The mono microphone stream uses about 0.8 Mbit/s in each direction. Enabling stereo system audio adds about 1.5 Mbit/s from sender to receiver. The virtual input uses `module-null-sink` and `module-remap-source`. To check the active input from a terminal, run `pactl list short sources` and look for `micshare_remote`.
 
 ## Publish a release
 

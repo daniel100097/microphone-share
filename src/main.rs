@@ -12,6 +12,7 @@ use std::{
 
 use anyhow::{Context as _, Result, bail};
 use async_channel::Sender;
+use audio::DesktopMode;
 use discovery::{Discovery, Peer};
 use gpui::{
     App, Application, Bounds, ClipboardItem, Context, Div, Entity, FontWeight, SharedString,
@@ -43,7 +44,7 @@ enum Phase {
     Exchanging,
     Verify(String),
     Confirmed,
-    Live { sending: bool },
+    Live { sending: bool, desktop: DesktopMode },
     Closing,
 }
 
@@ -75,6 +76,7 @@ struct MicrophoneShare {
     peer: String,
     phase: Phase,
     share_microphone: bool,
+    desktop_choice: DesktopMode,
     generation: u64,
     session: Option<Session>,
 }
@@ -165,7 +167,8 @@ impl MicrophoneShare {
             notice: None,
             peer: String::new(),
             phase: Phase::Idle,
-            share_microphone: true,
+            share_microphone: false,
+            desktop_choice: DesktopMode::Off,
             generation: 0,
             session: None,
         }
@@ -195,7 +198,7 @@ impl MicrophoneShare {
                 self.phase = match event {
                     Event::Incoming => Phase::Incoming,
                     Event::Verify(code) => Phase::Verify(code),
-                    Event::Connected { sending } => Phase::Live { sending },
+                    Event::Connected { sending, desktop } => Phase::Live { sending, desktop },
                 };
             }
             Message::Finished(id, result) if id == self.generation => {
@@ -220,6 +223,8 @@ impl MicrophoneShare {
     fn end(&mut self, notice: Option<String>) {
         self.session.take();
         self.phase = Phase::Idle;
+        self.share_microphone = false;
+        self.desktop_choice = DesktopMode::Off;
         self.notice = notice;
     }
 
@@ -433,13 +438,13 @@ impl Render for MicrophoneShare {
                     "Waiting for confirmation",
                     "The connection will open when the other person confirms the code.",
                 ),
-                Phase::Live { sending: true } => (
-                    "Microphones connected",
+                Phase::Live { sending: true, .. } => (
+                    "Audio connected",
                     "Your local microphone is being shared. Select “Shared Microphone” as the input in the app that needs the remote audio.",
                 ),
-                Phase::Live { sending: false } => (
-                    "Receiving microphone",
-                    "Select “Shared Microphone” as the input in your app. This computer is receiving only.",
+                Phase::Live { sending: false, .. } => (
+                    "Audio connected",
+                    "Your local microphone is off. Select “Shared Microphone” in an app to use the other computer’s microphone.",
                 ),
                 Phase::Closing => ("Disconnecting", "Closing the connection…"),
                 Phase::Idle => unreachable!(),
@@ -473,6 +478,51 @@ impl Render for MicrophoneShare {
                                 cx.notify();
                             })),
                     );
+                let mut roles = div().flex().items_center().gap_2();
+                for (id, label, mode) in [
+                    ("system-off", "Off", DesktopMode::Off),
+                    ("system-send", "Send", DesktopMode::Send),
+                    ("system-play", "Play", DesktopMode::Play),
+                ] {
+                    let button = if mode == self.desktop_choice {
+                        primary(id, label, cx)
+                    } else {
+                        Button::new(id).label(label)
+                    };
+                    roles = roles.child(button.on_click(cx.listener(move |this, _, _, cx| {
+                        this.desktop_choice = mode;
+                        cx.notify();
+                    })));
+                }
+                session = session
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child("System audio")
+                            .child(roles),
+                    )
+                    .child(detail(
+                        "Choose Send here and Play on the computer with the speakers.",
+                    ));
+            }
+            if let Phase::Live { desktop, .. } = self.phase {
+                let route = match desktop {
+                    DesktopMode::Send => Some(
+                        "Select Remote Speakers as the output in your sound settings or in the app you want to send.",
+                    ),
+                    DesktopMode::Play => {
+                        Some("The other computer’s system audio plays through your local output.")
+                    }
+                    DesktopMode::Off if self.desktop_choice != DesktopMode::Off => Some(
+                        "System audio is off. To enable it, reconnect and choose Send on one computer and Play on the other.",
+                    ),
+                    DesktopMode::Off => None,
+                };
+                if let Some(route) = route {
+                    session = session.child(heading("System audio")).child(detail(route));
+                }
             }
             let mut buttons = div().flex().gap_2();
             if matches!(self.phase, Phase::Incoming) {
@@ -486,6 +536,7 @@ impl Render for MicrophoneShare {
                         this.consent(
                             Control::Confirm {
                                 share_microphone: this.share_microphone,
+                                desktop: this.desktop_choice,
                             },
                             cx,
                         )
@@ -631,7 +682,7 @@ fn main() -> Result<()> {
     Application::new().run(move |cx: &mut App| {
         gpui_component::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
-        let bounds = Bounds::centered(None, size(px(590.), px(475.)), cx);
+        let bounds = Bounds::centered(None, size(px(590.), px(560.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
