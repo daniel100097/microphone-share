@@ -13,6 +13,8 @@ python3 install.py
 
 Open **Microphone Share** from the shortcut. Each launch can check for updates in the background, at most once a day. The installer verifies the archive’s SHA-256 digest and tests the replacement executable. The updated binary takes effect on a subsequent launch. You can run the installer again to update immediately.
 
+On desktops with a StatusNotifierItem/AppIndicator tray, closing the window keeps the app running and preserves active audio connections. Click the tray icon, choose **Open Microphone Share**, or launch the desktop shortcut again to restore the window. An incoming pairing request also opens the window. Choose **Quit** from the tray menu to disconnect and exit. On desktops without a supported tray, closing the window exits the app.
+
 The binary is built on Ubuntu 24.04 and uses an X11 or Wayland desktop with a Vulkan-capable driver and a running per-user audio server. On Ubuntu or Debian, install these runtime dependencies if needed.
 
 ```sh
@@ -63,9 +65,9 @@ Audio travels directly over TCP as 48 kHz signed 16-bit PCM. The mono microphone
 
 GitHub Actions runs the Rust tests, builds the release executable, and checks that it starts with `--help` on every branch push and pull request. The Linux archive and desktop installer are available under **Artifacts** on the workflow run.
 
-To publish the tested archive to **Releases**, push a new version tag on the commit you want to ship. For example, these commands publish version 0.1.1 from the current commit.
+To publish the tested archive to **Releases**, push a new version tag on the commit you want to ship. For example, these commands publish version 0.1.2 from the current commit.
 
 ```sh
-git tag v0.1.1
-git push origin v0.1.1
+git tag v0.1.2
+git push origin v0.1.2
 ```

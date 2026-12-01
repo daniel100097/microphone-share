@@ -3,10 +3,13 @@ mod discovery;
 mod network;
 mod saved;
 mod transport;
+mod tray;
 
 use std::{
+    cell::RefCell,
     env,
     net::{Shutdown, TcpStream},
+    rc::Rc,
     sync::mpsc,
     thread::{self, JoinHandle},
 };
@@ -16,7 +19,7 @@ use async_channel::Sender;
 use audio::DesktopMode;
 use discovery::{Discovery, Peer};
 use gpui::{
-    App, Application, Bounds, ClipboardItem, Context, Div, Entity, FontWeight, SharedString,
+    App, Bounds, ClipboardItem, Context, Div, Entity, FontWeight, QuitMode, SharedString,
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
 use gpui_component::{
@@ -34,6 +37,17 @@ enum Message {
     Dialed(u64, Result<TcpStream>),
     Progress(u64, Event),
     Finished(u64, Result<()>),
+    TrayAvailable(bool),
+    ShowWindow,
+    Close,
+    Quit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowAction {
+    None,
+    Open,
+    Hide,
     Quit,
 }
 
@@ -65,8 +79,9 @@ impl Drop for Session {
     }
 }
 
-struct MicrophoneShare {
-    input: Entity<InputState>,
+struct AppState {
+    tray_available: bool,
+    address_input: String,
     tx: Sender<Message>,
     discovery: Option<Discovery>,
     peers: Vec<Peer>,
@@ -85,30 +100,8 @@ struct MicrophoneShare {
     session: Option<Session>,
 }
 
-impl MicrophoneShare {
-    fn new(port: u16, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Hostname or IP address"));
-        cx.subscribe(&input, |this, _, event, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.dial_input(cx);
-            } else if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        })
-        .detach();
-
-        let (tx, rx) = async_channel::bounded(32);
-        cx.spawn(async move |view, cx| {
-            while let Ok(message) = rx.recv().await {
-                if view
-                    .update(cx, |this, cx| this.handle(message, cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
+impl AppState {
+    fn new(port: u16, tx: Sender<Message>) -> Self {
         let mut discovery = None;
         let mut listen_address = None;
         let mut listen_port = 0;
@@ -144,24 +137,6 @@ impl MicrophoneShare {
             }
         }
 
-        // Finish the session outside the X11 window-manager callback.
-        let quit = tx.clone();
-        window.on_window_should_close(cx, move |_, cx| {
-            let quit = quit.clone();
-            cx.spawn(async move |_| {
-                let _ = quit.send(Message::Quit).await;
-            })
-            .detach();
-            false
-        });
-        // Let normal terminal and desktop termination run audio teardown as well.
-        let quit = tx.clone();
-        if let Err(error) = ctrlc::set_handler(move || {
-            let _ = quit.send_blocking(Message::Quit);
-        }) {
-            eprintln!("Could not install termination handler: {error}");
-        }
-
         let saved = saved::settings_dir().and_then(|dir| saved::load(&dir));
         let (saved_devices, notice) = match saved {
             Ok(devices) => (devices, None),
@@ -172,7 +147,8 @@ impl MicrophoneShare {
         };
 
         Self {
-            input,
+            tray_available: false,
+            address_input: String::new(),
             tx,
             discovery,
             peers: Vec::new(),
@@ -192,7 +168,7 @@ impl MicrophoneShare {
         }
     }
 
-    fn handle(&mut self, message: Message, cx: &mut Context<Self>) {
+    fn handle(&mut self, message: Message) -> WindowAction {
         match message {
             Message::Peers(peers) => self.peers = peers,
             Message::Inbound(socket) if matches!(self.phase, Phase::Idle) => {
@@ -211,8 +187,14 @@ impl MicrophoneShare {
                 if id == self.generation && !matches!(self.phase, Phase::Closing) =>
             {
                 self.phase = match event {
-                    Event::Incoming => Phase::Incoming,
-                    Event::Verify(code) => Phase::Verify(code),
+                    Event::Incoming => {
+                        self.phase = Phase::Incoming;
+                        return WindowAction::Open;
+                    }
+                    Event::Verify(code) => {
+                        self.phase = Phase::Verify(code);
+                        return WindowAction::Open;
+                    }
                     Event::Paired { name, listen_port } => {
                         self.remember(name, listen_port);
                         Phase::Confirmed
@@ -228,15 +210,18 @@ impl MicrophoneShare {
                 };
                 self.end(notice);
             }
-            Message::Quit => {
-                self.tx.close();
-                self.session.take();
-                self.discovery.take();
-                cx.quit();
+            Message::TrayAvailable(available) => {
+                self.tray_available = available;
+                if !available {
+                    return WindowAction::Open;
+                }
             }
-            _ => return,
+            Message::ShowWindow => return WindowAction::Open,
+            Message::Close if self.tray_available => return WindowAction::Hide,
+            Message::Close | Message::Quit => return WindowAction::Quit,
+            _ => {}
         }
-        cx.notify();
+        WindowAction::None
     }
 
     fn update_saved(&mut self, address: &str, name: Option<&str>) {
@@ -299,7 +284,7 @@ impl MicrophoneShare {
         self.phase = Phase::Request;
     }
 
-    fn dial(&mut self, target: Target, peer: String, cx: &mut Context<Self>) {
+    fn dial(&mut self, target: Target, peer: String) {
         if !matches!(self.phase, Phase::Idle) {
             return;
         }
@@ -316,24 +301,9 @@ impl MicrophoneShare {
         thread::spawn(move || {
             let _ = tx.send_blocking(Message::Dialed(id, target.connect()));
         });
-        cx.notify();
     }
 
-    fn dial_input(&mut self, cx: &mut Context<Self>) {
-        if !matches!(self.phase, Phase::Idle) {
-            return;
-        }
-        let input = self.input.read(cx).value();
-        match network::endpoint(input.as_ref()) {
-            Ok(addr) => self.dial(Target::Address(addr.clone()), addr, cx),
-            Err(error) => {
-                self.notice = Some(error.to_string());
-                cx.notify();
-            }
-        }
-    }
-
-    fn consent(&mut self, control: Control, cx: &mut Context<Self>) {
+    fn consent(&mut self, control: Control) {
         if let Some(session) = &self.session {
             let _ = session.commands.send(control);
             self.phase = match control {
@@ -341,25 +311,71 @@ impl MicrophoneShare {
                 Control::Confirm { .. } => Phase::Confirmed,
                 Control::Cancel => Phase::Closing,
             };
-            cx.notify();
         }
     }
 
-    fn cancel(&mut self, cx: &mut Context<Self>) {
+    fn cancel(&mut self) {
         if self.session.is_some() {
-            self.consent(Control::Cancel, cx);
+            self.consent(Control::Cancel);
         } else {
             self.generation += 1;
             self.end(None);
-            cx.notify();
         }
     }
 }
 
-impl Drop for MicrophoneShare {
+impl Drop for AppState {
     fn drop(&mut self) {
         self.tx.close();
         self.session.take();
+    }
+}
+
+struct MicrophoneShare {
+    state: Rc<RefCell<AppState>>,
+    input: Entity<InputState>,
+}
+
+impl MicrophoneShare {
+    fn new(state: Rc<RefCell<AppState>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Hostname or IP address")
+                .default_value(state.borrow().address_input.clone())
+        });
+        cx.subscribe(&input, |this, input, event, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.dial_input(cx);
+            } else if matches!(event, InputEvent::Change) {
+                this.state.borrow_mut().address_input = input.read(cx).value().to_string();
+                cx.notify();
+            }
+        })
+        .detach();
+        // X11 still holds its client borrow inside this callback. Handle the request
+        // on the next event-loop turn, after the window-manager callback returns.
+        let tx = state.borrow().tx.clone();
+        window.on_window_should_close(cx, move |_, cx| {
+            let tx = tx.clone();
+            cx.spawn(async move |_| {
+                let _ = tx.send(Message::Close).await;
+            })
+            .detach();
+            false
+        });
+        Self { state, input }
+    }
+
+    fn dial_input(&mut self, cx: &mut Context<Self>) {
+        let mut state = self.state.borrow_mut();
+        if !matches!(state.phase, Phase::Idle) {
+            return;
+        }
+        match network::endpoint(self.input.read(cx).value().as_ref()) {
+            Ok(addr) => state.dial(Target::Address(addr.clone()), addr),
+            Err(error) => state.notice = Some(error.to_string()),
+        }
+        cx.notify();
     }
 }
 
@@ -408,14 +424,15 @@ fn primary(id: &'static str, label: &'static str, cx: &App) -> Button {
 
 impl Render for MicrophoneShare {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let idle = matches!(self.phase, Phase::Idle);
-        let live = matches!(self.phase, Phase::Live { .. });
+        let state = self.state.borrow();
+        let idle = matches!(state.phase, Phase::Idle);
+        let live = matches!(state.phase, Phase::Live { .. });
         let mut body = div().flex().flex_col().gap_3();
 
         if idle {
-            if !self.saved_devices.is_empty() {
+            if !state.saved_devices.is_empty() {
                 let mut saved = card().child(heading("Saved devices"));
-                for (i, device) in self.saved_devices.iter().enumerate() {
+                for (i, device) in state.saved_devices.iter().enumerate() {
                     let device = device.clone();
                     let address = device.address.clone();
                     saved = saved.child(
@@ -438,17 +455,17 @@ impl Render for MicrophoneShare {
                             )
                             .child(Button::new(("forget", i)).ghost().label("Forget").on_click(
                                 cx.listener(move |this, _, _, cx| {
-                                    this.update_saved(&address, None);
+                                    this.state.borrow_mut().update_saved(&address, None);
                                     cx.notify();
                                 }),
                             ))
                             .child(Button::new(("reconnect", i)).label("Reconnect").on_click(
                                 cx.listener(move |this, _, _, cx| {
-                                    this.dial(
+                                    this.state.borrow_mut().dial(
                                         Target::Address(device.address.clone()),
                                         device.name.clone(),
-                                        cx,
-                                    )
+                                    );
+                                    cx.notify()
                                 }),
                             )),
                     );
@@ -456,14 +473,14 @@ impl Render for MicrophoneShare {
                 body = body.child(saved);
             }
             let mut nearby = card().child(heading("Nearby devices"));
-            if self.peers.is_empty() {
-                nearby = nearby.child(detail(if self.discovery.is_some() {
+            if state.peers.is_empty() {
+                nearby = nearby.child(detail(if state.discovery.is_some() {
                     "Searching the local network. Open Microphone Share on the other computer."
                 } else {
                     "Local discovery is unavailable."
                 }));
             }
-            for (index, peer) in self.peers.iter().enumerate() {
+            for (index, peer) in state.peers.iter().enumerate() {
                 let peer = peer.clone();
                 nearby = nearby.child(
                     div()
@@ -485,11 +502,11 @@ impl Render for MicrophoneShare {
                         )
                         .child(Button::new(("nearby", index)).label("Connect").on_click(
                             cx.listener(move |this, _, _, cx| {
-                                this.dial(
+                                this.state.borrow_mut().dial(
                                     Target::Nearby(peer.addresses.clone()),
                                     peer.name.clone(),
-                                    cx,
-                                )
+                                );
+                                cx.notify()
                             }),
                         )),
                 );
@@ -514,7 +531,7 @@ impl Render for MicrophoneShare {
                     ),
             );
         } else {
-            let (title, info) = match &self.phase {
+            let (title, info) = match &state.phase {
                 Phase::Dialing => ("Connecting", "Contacting the other computer…"),
                 Phase::Request => (
                     "Connection request",
@@ -550,10 +567,10 @@ impl Render for MicrophoneShare {
                     div()
                         .text_size(px(14.))
                         .text_color(rgb(LIME))
-                        .child(self.peer.clone()),
+                        .child(state.peer.clone()),
                 )
                 .child(detail(info));
-            if let Phase::Verify(code) = &self.phase {
+            if let Phase::Verify(code) = &state.phase {
                 session = session
                     .child(
                         div()
@@ -567,9 +584,9 @@ impl Render for MicrophoneShare {
                     .child(
                         Switch::new("share-microphone")
                             .label("Share this computer’s microphone")
-                            .checked(self.share_microphone)
+                            .checked(state.share_microphone)
                             .on_click(cx.listener(|this, checked, _, cx| {
-                                this.share_microphone = *checked;
+                                this.state.borrow_mut().share_microphone = *checked;
                                 cx.notify();
                             })),
                     );
@@ -579,13 +596,13 @@ impl Render for MicrophoneShare {
                     ("system-send", "Send", DesktopMode::Send),
                     ("system-play", "Play", DesktopMode::Play),
                 ] {
-                    let button = if mode == self.desktop_choice {
+                    let button = if mode == state.desktop_choice {
                         primary(id, label, cx)
                     } else {
                         Button::new(id).label(label)
                     };
                     roles = roles.child(button.on_click(cx.listener(move |this, _, _, cx| {
-                        this.desktop_choice = mode;
+                        this.state.borrow_mut().desktop_choice = mode;
                         cx.notify();
                     })));
                 }
@@ -602,7 +619,7 @@ impl Render for MicrophoneShare {
                         "Choose Send here and Play on the computer with the speakers.",
                     ));
             }
-            if let Phase::Live { desktop, .. } = self.phase {
+            if let Phase::Live { desktop, .. } = state.phase {
                 let route = match desktop {
                     DesktopMode::Send => Some(
                         "Select Remote Speakers as the output in your sound settings or in the app you want to send.",
@@ -610,7 +627,7 @@ impl Render for MicrophoneShare {
                     DesktopMode::Play => {
                         Some("The other computer’s system audio plays through your local output.")
                     }
-                    DesktopMode::Off if self.desktop_choice != DesktopMode::Off => Some(
+                    DesktopMode::Off if state.desktop_choice != DesktopMode::Off => Some(
                         "System audio is off. To enable it, reconnect and choose Send on one computer and Play on the other.",
                     ),
                     DesktopMode::Off => None,
@@ -620,41 +637,44 @@ impl Render for MicrophoneShare {
                 }
             }
             let mut buttons = div().flex().gap_2();
-            if matches!(self.phase, Phase::Incoming) {
-                buttons = buttons.child(
-                    primary("accept", "Accept connection", cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.consent(Control::Accept, cx))),
-                );
-            } else if matches!(self.phase, Phase::Verify(_)) {
+            if matches!(state.phase, Phase::Incoming) {
+                buttons = buttons.child(primary("accept", "Accept connection", cx).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.state.borrow_mut().consent(Control::Accept);
+                        cx.notify();
+                    }),
+                ));
+            } else if matches!(state.phase, Phase::Verify(_)) {
                 buttons = buttons.child(primary("confirm", "Codes match", cx).on_click(
                     cx.listener(|this, _, _, cx| {
-                        this.consent(
-                            Control::Confirm {
-                                share_microphone: this.share_microphone,
-                                desktop: this.desktop_choice,
-                            },
-                            cx,
-                        )
+                        let mut state = this.state.borrow_mut();
+                        let choice = Control::Confirm {
+                            share_microphone: state.share_microphone,
+                            desktop: state.desktop_choice,
+                        };
+                        state.consent(choice);
+                        cx.notify();
                     }),
                 ));
             }
-            if !matches!(self.phase, Phase::Closing) {
+            if !matches!(state.phase, Phase::Closing) {
                 let label = if live {
                     "Disconnect"
-                } else if matches!(self.phase, Phase::Incoming | Phase::Verify(_)) {
+                } else if matches!(state.phase, Phase::Incoming | Phase::Verify(_)) {
                     "Decline"
                 } else {
                     "Cancel"
                 };
-                buttons = buttons.child(
-                    Button::new("cancel")
-                        .label(label)
-                        .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
-                );
+                buttons = buttons.child(Button::new("cancel").label(label).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.state.borrow_mut().cancel();
+                        cx.notify();
+                    },
+                )));
             }
             body = body.child(session.child(buttons));
         }
-        for message in [&self.setup_error, &self.notice].into_iter().flatten() {
+        for message in [&state.setup_error, &state.notice].into_iter().flatten() {
             body = body.child(
                 div()
                     .text_sm()
@@ -662,7 +682,7 @@ impl Render for MicrophoneShare {
                     .child(message.clone()),
             );
         }
-        let local = self.listen_address.clone();
+        let local = state.listen_address.clone();
         let footer = div()
             .flex()
             .items_center()
@@ -676,7 +696,7 @@ impl Render for MicrophoneShare {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(detail(format!("This computer · {}", self.local_name)))
+                    .child(detail(format!("This computer · {}", state.local_name)))
                     .child(
                         div().font_family("monospace").text_sm().child(
                             local
@@ -774,28 +794,84 @@ fn main() -> Result<()> {
     if args.next().is_some() {
         bail!("Unexpected arguments. Use --help for usage.");
     }
-    Application::new().run(move |cx: &mut App| {
-        gpui_component::init(cx);
-        Theme::change(ThemeMode::Dark, None, cx);
-        let bounds = Bounds::centered(None, size(px(590.), px(560.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(420.), px(330.))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Microphone Share".into()),
-                    ..Default::default()
-                }),
-                app_id: Some("microphone-share".into()),
-                ..Default::default()
-            },
-            |window, cx| {
-                let app = cx.new(|cx| MicrophoneShare::new(port, window, cx));
-                cx.new(|cx| Root::new(app, window, cx))
-            },
-        )
-        .expect("open Microphone Share window");
-        cx.activate(true);
-    });
+    let (tx, rx) = async_channel::bounded(32);
+    let Some(_desktop_services) = tray::start(port, tx.clone()) else {
+        return Ok(());
+    };
+    let quit = tx.clone();
+    if let Err(error) = ctrlc::set_handler(move || {
+        let _ = quit.send_blocking(Message::Quit);
+    }) {
+        eprintln!("Could not install termination handler: {error}");
+    }
+    let state = Rc::new(RefCell::new(AppState::new(port, tx)));
+    let window_state = state.clone();
+    gpui_platform::application()
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx: &mut App| {
+            gpui_component::init(cx);
+            Theme::change(ThemeMode::Dark, None, cx);
+            open_window(window_state.clone(), cx);
+
+            cx.spawn(async move |cx| {
+                while let Ok(message) = rx.recv().await {
+                    let action = window_state.borrow_mut().handle(message);
+                    cx.update(|cx| {
+                        let window = cx.windows().first().copied();
+                        match action {
+                            WindowAction::None => cx.refresh_windows(),
+                            WindowAction::Open => {
+                                if let Some(window) = window {
+                                    let _ =
+                                        window.update(cx, |_, window, _| window.activate_window());
+                                    cx.refresh_windows();
+                                } else {
+                                    open_window(window_state.clone(), cx);
+                                }
+                            }
+                            WindowAction::Hide => {
+                                if let Some(window) = window {
+                                    let _ =
+                                        window.update(cx, |_, window, _| window.remove_window());
+                                }
+                            }
+                            WindowAction::Quit => cx.quit(),
+                        }
+                    });
+                    if action == WindowAction::Quit {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        });
+    // The running session belongs to the process, even when GPUI has no windows.
+    state.borrow().tx.close();
+    state.borrow_mut().session.take();
     Ok(())
+}
+
+fn open_window(state: Rc<RefCell<AppState>>, cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(590.), px(560.)), cx);
+    if let Err(error) = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(420.), px(330.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Microphone Share".into()),
+                ..Default::default()
+            }),
+            app_id: Some("microphone-share".into()),
+            ..Default::default()
+        },
+        |window, cx| {
+            let view = cx.new(|cx| MicrophoneShare::new(state.clone(), window, cx));
+            cx.new(|cx| Root::new(view, window, cx))
+        },
+    ) {
+        eprintln!("Could not open Microphone Share window: {error:#}");
+        if !state.borrow().tray_available {
+            cx.quit();
+        }
+    }
 }
