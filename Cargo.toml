@@ -1,6 +1,6 @@
 [package]
 name = "microphone-share"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 publish = false
 
@@ -11,5 +11,8 @@ ctrlc = { version = "3", features = ["termination"] }
 gpui = "0.2.2"
 gpui-component = "0.5.1"
 mdns-sd = { version = "0.22", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 snow = "0.10"
 socket2 = "0.6"
+tempfile = "3"

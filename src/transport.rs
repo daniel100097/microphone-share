@@ -13,9 +13,15 @@ use anyhow::{Context, Result, bail, ensure};
 use snow::{Builder, TransportState};
 
 use crate::audio::{self, DesktopMode, FRAME_BYTES, SYSTEM_FRAME_BYTES};
+use crate::discovery::display_name;
 
 const LEGACY_MAGIC: &[u8] = b"MICSHARE\x01";
-const MAGIC: &[u8] = b"MICSHARE\x02";
+const V2_MAGIC: &[u8] = b"MICSHARE\x02";
+const MAGIC: &[u8] = b"MICSHARE\x03";
+const CAPABILITY_ACK: u8 = 3;
+// The v3 metadata record contains a big-endian port, a one-byte length and
+// up to 63 ASCII display-name bytes. A zero port or an empty name means unknown.
+const METADATA_BYTES: usize = 2 + 1 + 63;
 const POLL: Duration = Duration::from_millis(100);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 const CONSENT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -35,7 +41,14 @@ pub enum Control {
 pub enum Event {
     Incoming,
     Verify(String),
-    Connected { sending: bool, desktop: DesktopMode },
+    Paired {
+        name: Option<String>,
+        listen_port: Option<u16>,
+    },
+    Connected {
+        sending: bool,
+        desktop: DesktopMode,
+    },
 }
 
 fn next_control(commands: &Receiver<Control>) -> Result<Option<Control>> {
@@ -154,28 +167,111 @@ fn verify(
     }
 }
 
+fn socket_options(socket: &TcpStream) -> io::Result<()> {
+    socket.set_nodelay(true)?;
+    socket.set_read_timeout(Some(POLL))?;
+    socket.set_write_timeout(Some(HANDSHAKE_TIMEOUT))
+}
+
+fn outgoing_hello(socket: &mut TcpStream, commands: &Receiver<Control>) -> Result<&'static [u8]> {
+    let endpoint = socket.peer_addr()?;
+    socket.write_all(MAGIC)?;
+    let mut ack = [0];
+    match read_until(
+        socket,
+        &mut ack,
+        Instant::now() + HANDSHAKE_TIMEOUT,
+        commands,
+    ) {
+        Ok(()) => {
+            ensure!(
+                ack == [CAPABILITY_ACK],
+                "Peer declined or sent an incompatible greeting"
+            );
+            Ok(MAGIC)
+        }
+        // v2 closes as soon as it sees an unknown preamble, before it prompts.
+        // Once a v3 peer has acknowledged the greeting, its decision is final.
+        Err(error)
+            if error.downcast_ref::<io::Error>().is_some_and(|io| {
+                matches!(
+                    io.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                )
+            }) =>
+        {
+            // Let the v2 UI finish removing the previous session before reconnecting.
+            thread::sleep(POLL);
+            next_control(commands)?;
+            let (send, connected) = mpsc::channel();
+            thread::spawn(move || {
+                let _ = send.send(TcpStream::connect_timeout(
+                    &endpoint,
+                    Duration::from_secs(4),
+                ));
+            });
+            loop {
+                next_control(commands)?;
+                match connected.recv_timeout(POLL) {
+                    Ok(result) => {
+                        *socket = result.context("Reconnecting to a previous app version")?;
+                        break;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => bail!("Reconnect worker stopped"),
+                    Err(mpsc::RecvTimeoutError::Timeout) => (),
+                }
+            }
+            socket_options(socket)?;
+            next_control(commands)?;
+            socket.write_all(V2_MAGIC)?;
+            Ok(V2_MAGIC)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn metadata(port: u16, name: &str) -> [u8; METADATA_BYTES] {
+    let mut payload = [0; METADATA_BYTES];
+    payload[..2].copy_from_slice(&port.to_be_bytes());
+    if let Some(name) = display_name(name) {
+        payload[2] = name.len() as u8;
+        payload[3..3 + name.len()].copy_from_slice(name.as_bytes());
+    }
+    payload
+}
+
+fn peer_metadata(payload: &[u8; METADATA_BYTES]) -> Result<Event> {
+    let port = u16::from_be_bytes([payload[0], payload[1]]);
+    let name = payload[3..]
+        .get(..usize::from(payload[2]))
+        .context("Invalid peer name length")?;
+    let name = display_name(std::str::from_utf8(name).context("Invalid peer name encoding")?);
+    Ok(Event::Paired {
+        name,
+        listen_port: (port != 0).then_some(port),
+    })
+}
+
 fn pair(
     socket: &mut TcpStream,
     initiator: bool,
+    listen_port: u16,
+    local_name: &str,
     commands: &Receiver<Control>,
     emit: &mut impl FnMut(Event),
 ) -> Result<(TransportState, bool, DesktopMode)> {
-    socket.set_nodelay(true)?;
-    socket.set_read_timeout(Some(POLL))?;
-    socket.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    socket_options(socket)?;
     let magic = if initiator {
-        socket.write_all(MAGIC)?;
+        let magic = outgoing_hello(socket, commands)?;
         let mut reply = [0];
-        read_until(socket, &mut reply, Instant::now() + CONSENT_TIMEOUT, commands)
-            .map_err(|error| {
-                if error.downcast_ref::<io::Error>().is_some_and(|io| matches!(io.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset)) {
-                    error.context("Peer closed before accepting. Update older peers or initiate a microphone-only connection from the older app")
-                } else {
-                    error
-                }
-            })?;
+        read_until(
+            socket,
+            &mut reply,
+            Instant::now() + CONSENT_TIMEOUT,
+            commands,
+        )?;
         ensure!(reply == [1], "Peer declined the connection");
-        MAGIC
+        magic
     } else {
         let mut header = [0; MAGIC.len()];
         read_until(
@@ -185,7 +281,10 @@ fn pair(
             commands,
         )?;
         let magic = if header == MAGIC {
+            socket.write_all(&[CAPABILITY_ACK])?;
             MAGIC
+        } else if header == V2_MAGIC {
+            V2_MAGIC
         } else if header == LEGACY_MAGIC {
             LEGACY_MAGIC
         } else {
@@ -233,6 +332,26 @@ fn pair(
     let mut crypto = handshake.into_transport_mode()?;
     emit(Event::Verify(code));
     let (share_microphone, desktop) = verify(socket, &mut crypto, commands, magic == LEGACY_MAGIC)?;
+    let peer = if magic == MAGIC {
+        let mut payload = metadata(listen_port, local_name);
+        let mut record = [0; METADATA_BYTES + TAG_BYTES];
+        crypto.write_message(&payload, &mut record)?;
+        socket.write_all(&record)?;
+        read_until(
+            socket,
+            &mut record,
+            Instant::now() + HANDSHAKE_TIMEOUT,
+            commands,
+        )?;
+        crypto.read_message(&record, &mut payload)?;
+        peer_metadata(&payload)?
+    } else {
+        Event::Paired {
+            name: None,
+            listen_port: None,
+        }
+    };
+    emit(peer);
     Ok((crypto, share_microphone, desktop))
 }
 
@@ -347,10 +466,19 @@ fn receive_audio(
 pub fn run(
     mut socket: TcpStream,
     initiator: bool,
+    listen_port: u16,
+    local_name: &str,
     commands: Receiver<Control>,
     mut emit: impl FnMut(Event),
 ) -> Result<()> {
-    let result = run_session(&mut socket, initiator, &commands, &mut emit);
+    let result = run_session(
+        &mut socket,
+        initiator,
+        listen_port,
+        local_name,
+        &commands,
+        &mut emit,
+    );
     // The UI can retain a duplicate descriptor for immediate cancellation.
     let _ = socket.shutdown(Shutdown::Both);
     result
@@ -359,10 +487,13 @@ pub fn run(
 fn run_session(
     socket: &mut TcpStream,
     initiator: bool,
+    listen_port: u16,
+    local_name: &str,
     commands: &Receiver<Control>,
     emit: &mut impl FnMut(Event),
 ) -> Result<()> {
-    let (crypto, share_microphone, desktop) = pair(socket, initiator, commands, emit)?;
+    let (crypto, share_microphone, desktop) =
+        pair(socket, initiator, listen_port, local_name, commands, emit)?;
     let crypto = Mutex::new(crypto);
     socket.set_read_timeout(Some(Duration::from_secs(15)))?;
     let sending = socket.try_clone()?;
@@ -457,11 +588,28 @@ mod tests {
             ] {
                 let events = events.clone();
                 scope.spawn(move || {
-                    let (crypto, sending, desktop) =
-                        pair(&mut socket, initiator, &controls, &mut |event| {
-                            events.send((initiator, event)).unwrap();
-                        })
-                        .unwrap();
+                    let (crypto, sending, desktop) = pair(
+                        &mut socket,
+                        initiator,
+                        if initiator { 50001 } else { 51117 },
+                        if initiator { "Office" } else { "Studio" },
+                        &controls,
+                        &mut |event| {
+                            if let Event::Paired { name, listen_port } = event {
+                                assert_eq!(
+                                    name.as_deref(),
+                                    Some(if initiator { "Studio" } else { "Office" })
+                                );
+                                assert_eq!(
+                                    listen_port,
+                                    Some(if initiator { 51117 } else { 50001 })
+                                );
+                            } else {
+                                events.send((initiator, event)).unwrap();
+                            }
+                        },
+                    )
+                    .unwrap();
                     assert_eq!(sending, initiator);
                     assert_eq!(
                         desktop,
@@ -577,18 +725,29 @@ mod tests {
         let (commands, controls) = mpsc::channel();
         thread::scope(|scope| {
             scope.spawn(move || {
-                let (crypto, sending, mode) = pair(&mut server, false, &controls, &mut |event| {
-                    commands
-                        .send(match event {
-                            Event::Incoming => Control::Accept,
-                            Event::Verify(_) => Control::Confirm {
-                                share_microphone: false,
-                                desktop: DesktopMode::Play,
-                            },
-                            _ => unreachable!(),
-                        })
-                        .unwrap();
-                })
+                let (crypto, sending, mode) = pair(
+                    &mut server,
+                    false,
+                    45000,
+                    "Studio",
+                    &controls,
+                    &mut |event| {
+                        commands
+                            .send(match event {
+                                Event::Incoming => Control::Accept,
+                                Event::Verify(_) => Control::Confirm {
+                                    share_microphone: false,
+                                    desktop: DesktopMode::Play,
+                                },
+                                Event::Paired {
+                                    name: None,
+                                    listen_port: None,
+                                } => return,
+                                _ => unreachable!(),
+                            })
+                            .unwrap();
+                    },
+                )
                 .unwrap();
                 assert!(!sending);
                 assert_eq!(mode, DesktopMode::Off);
@@ -636,15 +795,140 @@ mod tests {
     }
 
     #[test]
+    fn metadata_bounds_and_absent_values() {
+        let payload = metadata(60001, &("Desk\n".to_owned() + &"a".repeat(90)));
+        let Event::Paired { name, listen_port } = peer_metadata(&payload).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(listen_port, Some(60001));
+        let name = name.unwrap();
+        assert_eq!(name.len(), 63);
+        assert!(name.starts_with("Deska"));
+        assert!(matches!(
+            peer_metadata(&metadata(0, " ")).unwrap(),
+            Event::Paired {
+                name: None,
+                listen_port: None
+            }
+        ));
+        let mut malformed = payload;
+        malformed[2] = 64;
+        assert!(peer_metadata(&malformed).is_err());
+    }
+
+    #[test]
+    fn v2_listener_accepts_one_compatible_retry() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let (mut probe, _) = listener.accept().unwrap();
+                let mut header = [0; MAGIC.len()];
+                probe.read_exact(&mut header).unwrap();
+                assert_eq!(header, MAGIC);
+                drop(probe); // v2 rejects v3 without prompting.
+                let (mut peer, _) = listener.accept().unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                assert_eq!(peer.peek(&mut header).unwrap(), header.len());
+                assert_eq!(header, V2_MAGIC);
+                let (tx, rx) = mpsc::channel();
+                let (_, _, mode) =
+                    pair(
+                        &mut peer,
+                        false,
+                        50001,
+                        "Older",
+                        &rx,
+                        &mut |event| match event {
+                            Event::Incoming => tx.send(Control::Accept).unwrap(),
+                            Event::Verify(_) => tx
+                                .send(Control::Confirm {
+                                    share_microphone: false,
+                                    desktop: DesktopMode::Send,
+                                })
+                                .unwrap(),
+                            Event::Paired {
+                                name: None,
+                                listen_port: None,
+                            } => (),
+                            _ => unreachable!(),
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(mode, DesktopMode::Send);
+            });
+            let (tx, rx) = mpsc::channel();
+            let mut paired = false;
+            let (_, _, mode) = pair(
+                &mut client,
+                true,
+                50002,
+                "Newer",
+                &rx,
+                &mut |event| match event {
+                    Event::Verify(_) => tx
+                        .send(Control::Confirm {
+                            share_microphone: false,
+                            desktop: DesktopMode::Play,
+                        })
+                        .unwrap(),
+                    Event::Paired {
+                        name: None,
+                        listen_port: None,
+                    } => paired = true,
+                    _ => unreachable!(),
+                },
+            )
+            .unwrap();
+            assert!(paired);
+            assert_eq!(mode, DesktopMode::Play);
+        });
+    }
+
+    #[test]
+    fn capability_ack_then_close_or_decline_never_retries() {
+        for decline in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            thread::scope(|scope| {
+                scope.spawn(move || {
+                    let mut header = [0; MAGIC.len()];
+                    server.read_exact(&mut header).unwrap();
+                    assert_eq!(header, MAGIC);
+                    server.write_all(&[CAPABILITY_ACK]).unwrap();
+                    if decline {
+                        server.write_all(&[0]).unwrap();
+                    }
+                });
+                let (_tx, rx) = mpsc::channel();
+                assert!(pair(&mut client, true, 0, "", &rx, &mut |_| unreachable!()).is_err());
+            });
+            listener.set_nonblocking(true).unwrap();
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
     fn declined_request_never_exchanges_keys() {
         let (mut client, mut server) = sockets();
         let (commands, controls) = mpsc::channel();
         thread::scope(|scope| {
             scope.spawn(move || {
-                let result = pair(&mut server, false, &controls, &mut |event| {
-                    assert!(matches!(event, Event::Incoming));
-                    commands.send(Control::Cancel).unwrap();
-                });
+                let result = pair(
+                    &mut server,
+                    false,
+                    45000,
+                    "Studio",
+                    &controls,
+                    &mut |event| {
+                        assert!(matches!(event, Event::Incoming));
+                        commands.send(Control::Cancel).unwrap();
+                    },
+                );
                 assert!(result.is_err());
             });
             client.write_all(MAGIC).unwrap();
@@ -653,7 +937,7 @@ mod tests {
                 .unwrap();
             let mut response = Vec::new();
             client.read_to_end(&mut response).unwrap();
-            assert_eq!(response, [0]);
+            assert_eq!(response, [CAPABILITY_ACK, 0]);
         });
     }
 }

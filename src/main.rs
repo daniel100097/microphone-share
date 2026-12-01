@@ -1,6 +1,7 @@
 mod audio;
 mod discovery;
 mod network;
+mod saved;
 mod transport;
 
 use std::{
@@ -70,6 +71,9 @@ struct MicrophoneShare {
     discovery: Option<Discovery>,
     peers: Vec<Peer>,
     local_name: String,
+    listen_port: u16,
+    saved_devices: Vec<saved::Device>,
+    reconnect_address: Option<String>,
     listen_address: Option<String>,
     setup_error: Option<String>,
     notice: Option<String>,
@@ -107,10 +111,12 @@ impl MicrophoneShare {
         .detach();
         let mut discovery = None;
         let mut listen_address = None;
+        let mut listen_port = 0;
         let mut setup_error = None;
         match network::listen(port) {
             Ok(listener) => {
                 let port = listener.local_addr().expect("bound TCP listener").port();
+                listen_port = port;
                 listen_address = Some(
                     discovery::lan_address(port)
                         .map(|addr| addr.to_string())
@@ -156,15 +162,27 @@ impl MicrophoneShare {
             eprintln!("Could not install termination handler: {error}");
         }
 
+        let saved = saved::settings_dir().and_then(|dir| saved::load(&dir));
+        let (saved_devices, notice) = match saved {
+            Ok(devices) => (devices, None),
+            Err(error) => (
+                Vec::new(),
+                Some(format!("Could not read saved devices: {error:#}")),
+            ),
+        };
+
         Self {
             input,
             tx,
             discovery,
             peers: Vec::new(),
             local_name: discovery::local_name(),
+            listen_port,
+            saved_devices,
+            reconnect_address: None,
             listen_address,
             setup_error,
-            notice: None,
+            notice,
             peer: String::new(),
             phase: Phase::Idle,
             share_microphone: false,
@@ -180,11 +198,8 @@ impl MicrophoneShare {
             Message::Inbound(socket) if matches!(self.phase, Phase::Idle) => {
                 self.generation += 1;
                 self.notice = None;
-                self.peer = socket
-                    .peer_addr()
-                    .map(|addr| {
-                        std::net::SocketAddr::new(addr.ip().to_canonical(), addr.port()).to_string()
-                    })
+                self.peer = network::peer_address(&socket)
+                    .map(|addr| addr.to_string())
                     .unwrap_or_else(|_| "Remote device".into());
                 self.begin(socket, false);
             }
@@ -198,6 +213,10 @@ impl MicrophoneShare {
                 self.phase = match event {
                     Event::Incoming => Phase::Incoming,
                     Event::Verify(code) => Phase::Verify(code),
+                    Event::Paired { name, listen_port } => {
+                        self.remember(name, listen_port);
+                        Phase::Confirmed
+                    }
                     Event::Connected { sending, desktop } => Phase::Live { sending, desktop },
                 };
             }
@@ -220,8 +239,31 @@ impl MicrophoneShare {
         cx.notify();
     }
 
+    fn update_saved(&mut self, address: &str, name: Option<&str>) {
+        match saved::settings_dir().and_then(|dir| saved::change(&dir, address, name)) {
+            Ok(devices) => self.saved_devices = devices,
+            Err(error) => self.notice = Some(format!("Could not update saved devices: {error:#}")),
+        }
+    }
+
+    fn remember(&mut self, name: Option<String>, listen_port: Option<u16>) {
+        // On inbound TCP the source port is ephemeral. Only the authenticated
+        // peer's advertised listening port is a usable return address.
+        let address = self.reconnect_address.clone().or_else(|| {
+            let mut addr = network::peer_address(&self.session.as_ref()?.socket).ok()?;
+            addr.set_port(listen_port?);
+            Some(addr.to_string())
+        });
+        if let Some(address) = address {
+            let name = name.unwrap_or_else(|| self.peer.clone());
+            self.update_saved(&address, Some(&name));
+            self.peer = name;
+        }
+    }
+
     fn end(&mut self, notice: Option<String>) {
         self.session.take();
+        self.reconnect_address = None;
         self.phase = Phase::Idle;
         self.share_microphone = false;
         self.desktop_choice = DesktopMode::Off;
@@ -233,11 +275,18 @@ impl MicrophoneShare {
             Ok(socket) => socket,
             Err(error) => return self.end(Some(error.to_string())),
         };
+        if outgoing && self.reconnect_address.is_none() {
+            self.reconnect_address = network::peer_address(&socket)
+                .ok()
+                .map(|addr| addr.to_string());
+        }
+        let port = self.listen_port;
+        let name = self.local_name.clone();
         let (commands, rx) = mpsc::channel();
         let updates = self.tx.clone();
         let id = self.generation;
         let worker = thread::spawn(move || {
-            let result = transport::run(socket, outgoing, rx, |event| {
+            let result = transport::run(socket, outgoing, port, &name, rx, |event| {
                 let _ = updates.send_blocking(Message::Progress(id, event));
             });
             let _ = updates.send_blocking(Message::Finished(id, result));
@@ -257,6 +306,10 @@ impl MicrophoneShare {
         self.generation += 1;
         self.phase = Phase::Dialing;
         self.notice = None;
+        self.reconnect_address = match &target {
+            Target::Address(address) => Some(address.clone()),
+            Target::Nearby(_) => None,
+        };
         self.peer = peer;
         let id = self.generation;
         let tx = self.tx.clone();
@@ -360,6 +413,48 @@ impl Render for MicrophoneShare {
         let mut body = div().flex().flex_col().gap_3();
 
         if idle {
+            if !self.saved_devices.is_empty() {
+                let mut saved = card().child(heading("Saved devices"));
+                for (i, device) in self.saved_devices.iter().enumerate() {
+                    let device = device.clone();
+                    let address = device.address.clone();
+                    saved = saved.child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(device.name.clone()),
+                                    )
+                                    .child(detail(device.address.clone())),
+                            )
+                            .child(Button::new(("forget", i)).ghost().label("Forget").on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.update_saved(&address, None);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(Button::new(("reconnect", i)).label("Reconnect").on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.dial(
+                                        Target::Address(device.address.clone()),
+                                        device.name.clone(),
+                                        cx,
+                                    )
+                                }),
+                            )),
+                    );
+                }
+                body = body.child(saved);
+            }
             let mut nearby = card().child(heading("Nearby devices"));
             if self.peers.is_empty() {
                 nearby = nearby.child(detail(if self.discovery.is_some() {

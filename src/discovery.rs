@@ -22,7 +22,7 @@ pub fn local_name() -> String {
         .unwrap_or_else(|| "Linux computer".into())
 }
 
-fn display_name(name: &str) -> Option<String> {
+pub(crate) fn display_name(name: &str) -> Option<String> {
     let name: String = name
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || " .-_".contains(*c))

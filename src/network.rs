@@ -10,6 +10,18 @@ use socket2::{Domain, Protocol, Socket, Type};
 
 pub const DEFAULT_PORT: u16 = 47321;
 
+// A dual-stack listener reports IPv4 callers as mapped IPv6 addresses.
+// Retain the interface scope of native link-local IPv6 addresses.
+pub fn peer_address(stream: &TcpStream) -> io::Result<SocketAddr> {
+    let addr = stream.peer_addr()?;
+    Ok(match addr {
+        SocketAddr::V6(v6) if v6.ip().to_ipv4_mapped().is_some() => {
+            SocketAddr::new(addr.ip().to_canonical(), addr.port())
+        }
+        _ => addr,
+    })
+}
+
 pub fn listen(port: u16) -> io::Result<TcpListener> {
     let bind = |addr: SocketAddr| {
         let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;

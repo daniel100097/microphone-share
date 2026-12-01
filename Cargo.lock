@@ -3743,7 +3743,7 @@ dependencies = [
 
 [[package]]
 name = "microphone-share"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
@@ -3751,8 +3751,11 @@ dependencies = [
  "gpui",
  "gpui-component",
  "mdns-sd",
+ "serde",
+ "serde_json",
  "snow",
  "socket2",
+ "tempfile",
 ]
 
 [[package]]

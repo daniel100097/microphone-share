@@ -4,13 +4,22 @@ A Linux GPUI app that connects two computers and makes each computer’s microph
 
 ## Run on both computers
 
-On an x86-64 Linux desktop, download `microphone-share-linux-x86_64.tar.gz` from the repository’s **Releases** page. The binary is built on Ubuntu 24.04. It needs an X11 or Wayland desktop with a Vulkan-capable driver and a running per-user audio server. [Download the latest Linux archive](https://github.com/daniel100097/microphone-share/releases/latest/download/microphone-share-linux-x86_64.tar.gz)
+On an x86-64 Linux desktop, install the app for your user with Python 3.8 or newer. The installer downloads the latest stable binary and adds Microphone Share to the applications menu and your configured Desktop folder. [Download the desktop installer](https://github.com/daniel100097/microphone-share/releases/latest/download/install.py)
+
+```sh
+curl -fL https://github.com/daniel100097/microphone-share/releases/latest/download/install.py -o install.py
+python3 install.py
+```
+
+Open **Microphone Share** from the shortcut. Each launch can check for updates in the background, at most once a day. The installer verifies the archive’s SHA-256 digest and tests the replacement executable. The updated binary takes effect on a subsequent launch. You can run the installer again to update immediately.
+
+The binary is built on Ubuntu 24.04 and uses an X11 or Wayland desktop with a Vulkan-capable driver and a running per-user audio server. On Ubuntu or Debian, install these runtime dependencies if needed.
 
 ```sh
 sudo apt install fonts-dejavu-core pulseaudio-utils libxcb1 libxkbcommon0 libxkbcommon-x11-0
-tar -xzf microphone-share-linux-x86_64.tar.gz
-./microphone-share
 ```
+
+For a portable install, extract the archive and run `./microphone-share`. [Download the Linux archive](https://github.com/daniel100097/microphone-share/releases/latest/download/microphone-share-linux-x86_64.tar.gz)
 
 To build from source on Ubuntu or Debian, use a current stable Rust toolchain and install the development packages.
 
@@ -27,6 +36,8 @@ You can install the executable with `cargo install --locked --path .` and launch
 2. On the other computer, choose **Accept connection** to start the key exchange.
 3. Compare all five groups of the pairing code in person or over a trusted call. The microphone switch starts off for each connection. Turn on **Share this computer’s microphone** only on a PC whose microphone you want to send. Choose **Codes match** on both machines if the codes match. Choose **Decline** if they differ.
 4. In your recording, meeting, or streaming app, select **Shared Microphone**. Disconnect from either computer to stop sharing and remove the virtual inputs.
+
+After both people confirm, the app remembers the device under **Saved devices**. Choose **Reconnect** to send a new request or **Forget** to remove the entry. Names and reconnect addresses are stored in `$XDG_CONFIG_HOME/microphone-share/connections.json`, normally `~/.config/microphone-share/connections.json`. Every session gets fresh keys, requires acceptance, and starts with audio sharing off. An incoming peer must advertise a listening port for its address to be saved. Reconnecting across the internet still requires a reachable address and port.
 
 When local sharing is enabled, the app captures the default recording source when the session opens, excluding monitor sources and its own virtual input. If the default is excluded, it uses the next available input. A computer without a local input can still receive audio. Select your preferred local microphone in the system sound settings before pairing.
 
@@ -50,11 +61,11 @@ Audio travels directly over TCP as 48 kHz signed 16-bit PCM. The mono microphone
 
 ## Publish a release
 
-GitHub Actions runs the Rust tests, builds the release executable, and checks that it starts with `--help` on every branch push and pull request. The Linux archive is available under **Artifacts** on the workflow run.
+GitHub Actions runs the Rust tests, builds the release executable, and checks that it starts with `--help` on every branch push and pull request. The Linux archive and desktop installer are available under **Artifacts** on the workflow run.
 
-To publish the tested archive to **Releases**, push a new version tag on the commit you want to ship. For the first release, run these commands after pushing the project to GitHub.
+To publish the tested archive to **Releases**, push a new version tag on the commit you want to ship. For example, these commands publish version 0.1.1 from the current commit.
 
 ```sh
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.1.1
+git push origin v0.1.1
 ```
