@@ -1,0 +1,52 @@
+# Microphone Share
+
+A Linux GPUI app that connects two computers and makes each computer’s microphone available on the other as **Shared Microphone**. It works with PulseAudio and PipeWire’s PulseAudio service (`pipewire-pulse`).
+
+## Run on both computers
+
+On an x86-64 Linux desktop, download `microphone-share-linux-x86_64.tar.gz` from the repository’s **Releases** page. The binary is built on Ubuntu 24.04. It needs an X11 or Wayland desktop with a Vulkan-capable driver and a running per-user audio server.
+
+```sh
+sudo apt install fonts-dejavu-core pulseaudio-utils libxcb1 libxkbcommon0 libxkbcommon-x11-0
+tar -xzf microphone-share-linux-x86_64.tar.gz
+./microphone-share
+```
+
+To build from source on Ubuntu or Debian, use a current stable Rust toolchain and install the development packages.
+
+```sh
+sudo apt install build-essential pkg-config libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev fonts-dejavu-core pulseaudio-utils
+cargo run --locked
+```
+
+You can install the executable with `cargo install --locked --path .` and launch it with `microphone-share`. To listen on a different TCP port, run `microphone-share --port 50000`.
+
+## Connect
+
+1. On either computer, choose **Connect** beside the other computer in **Nearby devices**. LAN discovery uses mDNS on UDP port 5353. You can also use **Direct connection** with a hostname, IPv4 address, or IPv6 address. Examples include `studio.local`, `192.168.1.25:50000`, and `[2001:db8::25]:50000`.
+2. On the other computer, choose **Accept connection** to start the key exchange.
+3. Compare all five groups of the pairing code in person or over a trusted call. Each person can turn off **Share this computer’s microphone** to receive only. Choose **Codes match** on both machines if the codes match. Choose **Decline** if they differ.
+4. In your recording, meeting, or streaming app, select **Shared Microphone**. Disconnect from either computer to stop sharing and remove the virtual inputs.
+
+When local sharing is enabled, the app captures the default recording source when the session opens, excluding monitor sources and its own virtual input. If the default is excluded, it uses the next available input. A computer without a local input can still receive audio. Select your preferred local microphone in the system sound settings before pairing.
+
+### Across the internet
+
+Enter the other computer’s reachable public IP address, DNS name, or VPN address. The default is **TCP 47321**. Allow inbound connections to that port on the accepting computer. Behind a typical IPv4 NAT, forward the port from its router to that computer. If neither side has a publicly reachable port, use a VPN that provides connectivity between the peers. The address shown under **This computer** is a local-network address.
+
+### Audio and encryption
+
+Each connection uses a fresh Noise XX handshake (`Noise_XX_25519_ChaChaPoly_BLAKE2s`). The displayed code comes from the handshake transcript and authenticates the connection when compared independently. Microphone capture and virtual input creation start after both confirmations. One active peer can connect at a time.
+
+Audio travels directly over TCP as 48 kHz mono, signed 16-bit PCM, using about 0.8 Mbit/s in each direction. The virtual input uses `module-null-sink` and `module-remap-source`. To check the active input from a terminal, run `pactl list short sources` and look for `micshare_remote`.
+
+## Publish a release
+
+GitHub Actions runs the Rust tests, builds the release executable, and checks that it starts with `--help` on every branch push and pull request. The Linux archive is available under **Artifacts** on the workflow run.
+
+To publish the tested archive to **Releases**, push a new version tag on the commit you want to ship. For the first release, run these commands after pushing the project to GitHub.
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```

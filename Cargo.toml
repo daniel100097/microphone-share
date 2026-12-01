@@ -1,0 +1,15 @@
+[package]
+name = "microphone-share"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+async-channel = "2"
+ctrlc = { version = "3", features = ["termination"] }
+gpui = "0.2.2"
+gpui-component = "0.5.1"
+mdns-sd = { version = "0.22", default-features = false }
+snow = "0.10"
+socket2 = "0.6"
