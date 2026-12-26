@@ -1,3 +1,5 @@
+<img src="assets/logo.svg" width="64" height="64" alt="Microphone Share logo">
+
 # Microphone Share
 
 A Linux GPUI app that connects two computers and makes each computer’s microphone available on the other as **Shared Microphone**. It can also send stereo system audio from one computer to the other computer’s speakers. It works with PulseAudio and PipeWire’s PulseAudio service (`pipewire-pulse`).
